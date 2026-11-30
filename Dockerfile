@@ -11,7 +11,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -o backend .
 
 FROM scratch
 
-LABEL org.opencontainers.image.source=https://github.com/iammonika10/TP-DevOps_Rhina_LACMOU
+LABEL org.opencontainers.image.source=https://github.com/iammonika10/tp-devops_rhina_lacmou
 
 COPY --from=builder /app/backend /backend
 
