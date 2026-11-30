@@ -1,10 +1,11 @@
 # DOC: https://docs.github.com/en/actions/publishing-packages/publishing-docker-images
-name: Build the app docker image
+name: CI/CD - Cats API
 
 on:
   push
 
 jobs:
+  # 1. Calcule la version et le nom de l'image (déjà fait par le prof, nom mis en minuscules)
   versioning:
     runs-on: ubuntu-latest
     outputs:
@@ -12,48 +13,109 @@ jobs:
       imageName: ${{ steps.versioning.outputs.imageName }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Compute versions
         id: versioning
         run: |
           version=$(git rev-parse --short HEAD)
-          imageName=ghcr.io/${{github.repository}}:$version
+          # Docker exige un nom d'image en minuscules : ,, met la variable en minuscules
+          imageName=ghcr.io/${GITHUB_REPOSITORY,,}:$version
           echo "version=$version" >> $GITHUB_OUTPUT
           echo "imageName=$imageName" >> $GITHUB_OUTPUT
           echo "the image name :'$imageName'"
           echo "## 🔖 New version '$version'" >> $GITHUB_STEP_SUMMARY
           echo "## 📦 Image '$imageName'" >> $GITHUB_STEP_SUMMARY
 
+  # 2. Tests unitaires : aucun serveur nécessaire
+  unit-tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Unit tests
+        run: go test -v -cover .
+
+  # 3. Construire l'image avec le Dockerfile et la pousser sur ghcr.io
   build-and-push:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
 
-    needs: [versioning]
+    needs: [versioning, unit-tests]
 
     steps:
-      - uses: actions/checkout@v4
-        
-      - run: echo "${{secrets.GITHUB_TOKEN}}" | docker login ghcr.io -u "${{github.actor}}" --password-stdin
-   
-  
+      - uses: actions/checkout@v7
+
+      - name: Login to ghcr.io
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ needs.versioning.outputs.imageName }}
+
+  # 4. Tests API contre l'image qui vient d'être poussée
   api-tests:
     runs-on: ubuntu-latest
     needs: [build-and-push, versioning]
 
     # Our API server, running in the background
-    # services:
-    #   backend:
-    #     image: ${{needs.versioning.outputs.imageName}}
-    #     credentials:
-    #       username: ${{github.actor}}
-    #       password: ${{secrets.GITHUB_TOKEN}}
-    #     ports:
-    #     - 8080:8080
+    services:
+      backend:
+        image: ${{ needs.versioning.outputs.imageName }}
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+        ports:
+          - 8080:8080
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
       - name: API tests
         run: |
-          echo "## 🌐 API tests using ${{needs.v.outputs.imageName}}" >> $GITHUB_STEP_SUMMARY
+          echo "## 🌐 API tests using ${{ needs.versioning.outputs.imageName }}" >> $GITHUB_STEP_SUMMARY
+          go test -count=1 -v ./test/apitests
+
+  # 5. Déploiement continu (gitops) : écrire la nouvelle version sur la branche deploy-dev
+  deploy-dev:
+    runs-on: ubuntu-latest
+    needs: [api-tests, versioning]
+    # On ne déploie que le code de la branche principale
+    if: github.ref == 'refs/heads/master'
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: deploy-dev
+
+      - name: Update version.txt on deploy-dev
+        run: |
+          echo "${{ needs.versioning.outputs.version }}" > version.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.txt
+          if git diff --cached --quiet; then
+            echo "Version déjà à jour, rien à déployer"
+          else
+            git commit -m "Deploy ${{ needs.versioning.outputs.version }} to dev"
+            git push
+          fi
+          echo "## 🚀 Version '${{ needs.versioning.outputs.version }}' déployée sur deploy-dev" >> $GITHUB_STEP_SUMMARY
